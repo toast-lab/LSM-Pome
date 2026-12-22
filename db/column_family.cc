@@ -568,6 +568,9 @@ ColumnFamilyData::ColumnFamilyData(
       last_memtable_id_(0),
       db_paths_registered_(false),
       mempurge_used_(false) {
+  // Pome: one more user of the process-wide compaction queues (released in
+  // ~ColumnFamilyData; the last one tears the queues down).
+  urings.cfd_users.fetch_add(1, std::memory_order_acq_rel);
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -665,14 +668,26 @@ ColumnFamilyData::ColumnFamilyData(
 ColumnFamilyData::~ColumnFamilyData() {
   {
     std::lock_guard<std::mutex> lock(urings.mtx);
-    urings.clear_all(uring_type::uring_compaction_type);
+    // FIX(TODO.9/TODO.10): the compaction queues are shared by every column
+    // family of every DB in the process. The original code tore them down in
+    // every ColumnFamilyData destructor, so dropping one column family (or
+    // closing one of two DBs) freed queues that live compactions still used
+    // (SIGFPE / use-after-free), and the fds kept for deferred fsyncs were
+    // never closed. Tear down only when the last column family goes away, and
+    // drain first: wait for the in-flight fsyncs and close their fds.
+    if (urings.cfd_users.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      urings.DrainAllCompactionQueues();
+      urings.clear_all(uring_type::uring_compaction_type);
+      // The log rings are re-created by the next init_queues as well; free
+      // them here or every reopen leaks 16 io_uring fds.
+      urings.clear_all(uring_type::uring_log_type);
 
-    // remove all the ref file because they already have been synced from the above step
-    for (auto& kv : urings.no_ref) {
-      urings.ToBeDeteleted.insert(std::make_pair(kv.first, std::move(kv.second)));
+      // remove all the ref file because they already have been synced from the above step
+      for (auto& kv : urings.no_ref) {
+        urings.ToBeDeteleted.insert(std::make_pair(kv.first, std::move(kv.second)));
+      }
+      urings.no_ref.clear();
     }
-    urings.no_ref.clear();
-
   }
 
   assert(refs_.load(std::memory_order_relaxed) == 0);

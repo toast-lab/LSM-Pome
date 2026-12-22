@@ -112,6 +112,7 @@ bool Urings::init_queues(uint16_t compaction_num, uint8_t log_num, uint16_t comp
       clear_all(uring_type::uring_compaction_type);  // FIX(bug#9): free both
       return false;
     }
+    this->InitRateCtl();
     this->init = true;
     return true;
 }
@@ -262,6 +263,144 @@ void Urings::clear_all(uring_type queue_type)
  * drains of the same single-consumer completion queue and protects the
  * reserve_input/no_ref/ToBeDeteleted maps mutated below (same discipline as
  * PurgeObsoleteFiles in db_impl_files.cc). Lock order: urings.mtx -> qmtx. */
+namespace {
+const char* PomeEnv(const char* name) {
+  const char* v = getenv(name);
+  return (v != nullptr && *v != '\0') ? v : nullptr;
+}
+void PomeEnvDouble(const char* name, double* out) {
+  if (const char* v = PomeEnv(name)) *out = strtod(v, nullptr);
+}
+void PomeEnvInt(const char* name, int* out) {
+  if (const char* v = PomeEnv(name)) *out = (int)strtol(v, nullptr, 10);
+}
+void PomeEnvBool(const char* name, bool* out) {
+  if (const char* v = PomeEnv(name)) *out = strtol(v, nullptr, 10) != 0;
+}
+}  // namespace
+
+int PomeRcModeFromString(const char* m)
+{
+  if (m == nullptr) return kPomeRcPaper;
+  if (strcmp(m, "off") == 0 || strcmp(m, "stock") == 0) return kPomeRcOff;
+  if (strcmp(m, "paper") != 0) {
+    fprintf(stderr, "[pome-rc] unknown POME_RC_MODE=%s, using paper\n", m);
+  }
+  return kPomeRcPaper;
+}
+
+void Urings::InitRateCtl()
+{
+  static std::once_flag once;
+  std::call_once(once, [this]() {
+    PomeRcConfig c;
+    c.mode = PomeRcModeFromString(PomeEnv("POME_RC_MODE"));
+    PomeEnvInt("POME_RC_K", &c.K);
+    if (c.K < 0) c.K = 0;
+    if (c.K > 20) c.K = 20;
+    double tick_ms = 1000;
+    PomeEnvDouble("POME_RC_TICK_MS", &tick_ms);
+    if (tick_ms < 10) tick_ms = 10;
+    c.tick_us = (uint64_t)(tick_ms * 1000.0);
+    PomeEnvDouble("POME_RC_ALPHA", &c.alpha);
+    PomeEnvDouble("POME_RC_DEMAND", &c.demand);
+    PomeEnvInt("POME_RC_HOLD", &c.hold);
+    PomeEnvInt("POME_RC_RELAX", &c.relax);
+    if (c.hold < 1) c.hold = 1;
+    if (c.relax < 1) c.relax = 1;
+    PomeEnvDouble("POME_RC_UB_HALFLIFE_S", &c.ub_halflife_s);
+    if (c.ub_halflife_s <= 0) c.ub_halflife_s = 1e18;  // 0 = never decay
+    double mbps = 0;
+    PomeEnvDouble("POME_RC_WAL_UB_MBPS", &mbps);
+    if (mbps > 0) { c.ub_wal_pinned = true; c.ub_wal_Bps = mbps * 1048576.0; }
+    mbps = 0;
+    PomeEnvDouble("POME_RC_L0_UB_MBPS", &mbps);
+    if (mbps > 0) { c.ub_l0_pinned = true; c.ub_l0_Bps = mbps * 1048576.0; }
+    PomeEnvDouble("POME_RC_HEAD_LO", &c.head_lo);
+    PomeEnvDouble("POME_RC_HEAD_HI", &c.head_hi);
+    PomeEnvInt("POME_RC_BASE_KMAX", &c.base_kmax);
+    if (c.base_kmax < 0) c.base_kmax = 0;
+    PomeEnvDouble("POME_RC_MISS_RELAX_PS", &c.miss_relax_ps);
+    PomeEnvInt("POME_RC_FORCE_K", &c.force_k);
+    if (c.force_k > c.K) c.force_k = c.K;
+    PomeEnvDouble("POME_RC_FORCE_UNTIL_S", &c.force_until_s);
+    PomeEnvBool("POME_RC_NO_CAP", &c.no_cap);
+    this->rc = c;
+  });
+}
+
+std::string Urings::RateCtlConfigString() const
+{
+  const PomeRcConfig& c = this->rc;
+  const char* mode = c.mode == kPomeRcOff ? "off" : "paper";
+  char buf[768];
+  snprintf(buf, sizeof(buf),
+           "mode=%s K=%d tick_ms=%.0f alpha=%.2f demand=%.2f hold=%d "
+           "relax=%d ub_halflife_s=%.0f ub_wal=%s%.1fMB/s ub_l0=%s%.1fMB/s "
+           "head_lo=%.2f head_hi=%.2f base_kmax=%d miss_relax_ps=%.0f "
+           "force_k=%d force_until_s=%.0f no_cap=%d",
+           mode, c.K, c.tick_us / 1000.0, c.alpha, c.demand, c.hold, c.relax,
+           c.ub_halflife_s > 1e17 ? 0.0 : c.ub_halflife_s,
+           c.ub_wal_pinned ? "pinned:" : "learn:", c.ub_wal_Bps / 1048576.0,
+           c.ub_l0_pinned ? "pinned:" : "learn:", c.ub_l0_Bps / 1048576.0,
+           c.head_lo, c.head_hi, c.base_kmax, c.miss_relax_ps,
+           c.force_k, c.force_until_s, (int)c.no_cap);
+  return std::string(buf);
+}
+
+// Reap only queues whose job is completely finished and whose completions are
+// all ready. job_finished guarantees Run will not write store_filenumber of
+// this queue any more; cq_ready >= sync_count guarantees the reap never blocks.
+size_t Urings::ReapFinishedQueues()
+{
+  if (!this->init || this->compaction_urings == nullptr) return 0;
+  size_t n = 0;
+  const uint16_t size = this->compaction_queue_size;
+  auto reapable = [](struct uring_queue* q) {
+    return q->running.load(std::memory_order_acquire) &&
+           q->job_finished.load(std::memory_order_acquire) &&
+           !q->sync_failed.load(std::memory_order_acquire) &&
+           q->sync_count != 0 &&
+           io_uring_cq_ready(&q->uring) >= q->sync_count;
+  };
+  for (uint16_t i = 0; i < size; ++i)
+  {
+    struct uring_queue* q = this->compaction_urings[i];
+    if (q == nullptr) continue;
+    if (!reapable(q)) continue;  // cheap unlocked filter
+    std::lock_guard<std::mutex> lk(this->mtx);
+    // Re-check under urings.mtx. Between the unlocked check and here the
+    // queue may have been released and claimed by a new job that has set
+    // producer_done but is still recording its inputs in store_filenumber;
+    // reaping it then would free the queue under that job. A queue whose
+    // job_finished is set cannot be released or claimed while urings.mtx is
+    // held (both wait_for_queue and the reclaim path run under it).
+    if (!reapable(q)) continue;
+    this->wait_for_queue(q);
+    n += 1;
+  }
+  return n;
+}
+
+size_t Urings::DrainAllCompactionQueues()
+{
+  if (!this->init || this->compaction_urings == nullptr) return 0;
+  size_t n = 0;
+  for (uint16_t i = 0; i < this->compaction_queue_size; ++i)
+  {
+    struct uring_queue* q = this->compaction_urings[i];
+    if (q == nullptr) continue;
+    if (!q->running.load(std::memory_order_acquire)) continue;
+    // A running queue with sync_count == 0 may still hold recorded inputs
+    // (store_filenumber) to promote, so it is drained as well.
+    // wait_for_queue itself re-checks producer_done under qmtx and returns
+    // without touching a queue whose producer is still submitting.
+    this->wait_for_queue(q);
+    n += 1;
+  }
+  return n;
+}
+
 struct uring_queue* Urings::wait_for_queue(struct uring_queue* uptr)
 {
   if(!uptr->running) return uptr;

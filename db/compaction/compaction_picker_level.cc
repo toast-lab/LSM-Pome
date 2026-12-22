@@ -20,6 +20,7 @@
 namespace ROCKSDB_NAMESPACE {
   extern Urings urings;
 
+
 bool LevelCompactionPicker::NeedsCompaction(
     const VersionStorageInfo* vstorage) const {
   if (!vstorage->ExpiredTtlFiles().empty()) {
@@ -38,44 +39,21 @@ bool LevelCompactionPicker::NeedsCompaction(
     return true;
   }
 
-  // huyp: change score_adjustment
-  // check whether enough read request happens in the previous period
-  // if not happen, lower the score to avoid too many compactions
-  // set the boud to avoid score overflow
-  const double lower_bound = 1.0 /8;
-  const double upper_bound = 8.0;
-
-  // FIX: snapshot-and-reset the racy counter once with an atomic exchange so
-  // both branches see one consistent value (was two separate lock-free reads
-  // plus a non-atomic reset below).
-  uint32_t seeks = urings.allowed_seeks.exchange(0, std::memory_order_relaxed);
-
-  // not too many read requests, lower the frequency
-  if ( (seeks<8) && (urings.score_adjustment < upper_bound) ) {
-    urings.score_adjustment *=2.0;  
-  }
-  
-  // too many seek misses, do more compactions
-  if ( (seeks>8) && (urings.score_adjustment > lower_bound) )  {
-    urings.score_adjustment /=2.0;
-  }
-
-  // allowed_seeks already reset atomically by the exchange() above
-  
-
+  // Pome I/O rate controller (paper / off). Pure function of the version and
+  // this CF's congestion step: L0 keeps its score; a non-L0 level qualifies
+  // when its score is >= 1 and its size/target ratio reaches
+  // 2^min(k_cong, kcap) (PomeEligible). The same predicate is applied in
+  // LevelCompactionBuilder::SetupInitialFiles, so gate and picker agree.
+  const int k_cong =
+      (urings.rc.mode == kPomeRcPaper) ? pome_k_cong() : 0;
   for (int i = 0; i <= vstorage->MaxInputLevel(); i++) {
-    if (vstorage->CompactionScore(i) >= urings.score_adjustment) { 
+    if (vstorage->CompactionScore(i) < 1) {
+      break;  // scores are sorted in descending order
+    }
+    const int level = vstorage->CompactionScoreLevel(i);
+    if (level == 0 || vstorage->PomeEligible(level, k_cong)) {
       return true;
     }
-
-    // check l0 whether meets the condition
-
-    // find l0 level
-    // if (vstorage->CompactionScoreLevel(i)==0){
-    //   if (vstorage->CompactionScore(i) >= 1.0) { 
-    //     return true;
-    //   }
-    // }
   }
   return false;
 }
@@ -224,6 +202,15 @@ void LevelCompactionBuilder::SetupInitialFiles() {
     start_level_ = vstorage_->CompactionScoreLevel(i);
     assert(i == 0 || start_level_score_ <= vstorage_->CompactionScore(i - 1));
     if (start_level_score_ >= 1) {
+      // Pome I/O rate controller: skip non-L0 levels below the current
+      // congestion threshold (same predicate as NeedsCompaction).
+      if (start_level_ > 0 &&
+          !vstorage_->PomeEligible(start_level_,
+                                   urings.rc.mode == kPomeRcPaper
+                                       ? compaction_picker_->pome_k_cong()
+                                       : 0)) {
+        continue;
+      }
       if (skipped_l0_to_base && start_level_ == vstorage_->base_level()) {
         // If L0->base_level compaction is pending, don't schedule further
         // compaction from base level. Otherwise L0->base_level compaction

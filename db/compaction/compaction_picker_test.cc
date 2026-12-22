@@ -12,6 +12,7 @@
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/compaction/file_pri.h"
+#include "db/db_impl/pome_rc.h"
 #include "rocksdb/advanced_options.h"
 #include "table/unique_id_impl.h"
 #include "test_util/testharness.h"
@@ -19,6 +20,7 @@
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+extern Urings urings;
 
 class CountingLogger : public Logger {
  public:
@@ -482,6 +484,328 @@ TEST_F(CompactionPickerTest, LevelTriggerDynamic4) {
 
 // Universal and FIFO Compactions are not supported in ROCKSDB_LITE
 #ifndef ROCKSDB_LITE
+
+// ---- Pome I/O rate controller (POME_RC_MODE) ----
+// Saves and restores the process-wide controller state touched by a test.
+class PomeRcGuard {
+ public:
+  PomeRcGuard()
+      : rc_(urings.rc), seeks_(urings.allowed_seeks.load()) {}
+  ~PomeRcGuard() {
+    urings.rc = rc_;
+    urings.allowed_seeks.store(seeks_);
+  }
+
+ private:
+  PomeRcConfig rc_;
+  uint32_t seeks_;
+};
+
+class PomeRcPickerTest : public CompactionPickerTest {
+ public:
+  static constexpr uint64_t kMB = 1024 * 1024;
+  void SetUpLevels() {
+    mutable_cf_options_.max_bytes_for_level_base = 10 * kMB;
+    mutable_cf_options_.max_bytes_for_level_multiplier = 10;
+    mutable_cf_options_.target_file_size_base = 10 * kMB;
+    mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+    mutable_cf_options_.RefreshDerivedOptions(ioptions_);
+    NewVersionStorage(6, kCompactionStyleLevel);
+  }
+  // Adds n files of 'size' bytes each with disjoint key ranges to 'level'.
+  void AddRun(int level, uint32_t first_number, int n, uint64_t size) {
+    for (int i = 0; i < n; ++i) {
+      std::string lo = std::to_string(100000 + i * 1000);
+      std::string hi = std::to_string(100000 + i * 1000 + 999);
+      Add(level, first_number + i, lo.c_str(), hi.c_str(), size);
+    }
+  }
+  std::unique_ptr<Compaction> Pick() {
+    return std::unique_ptr<Compaction>(level_compaction_picker.PickCompaction(
+        cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+        &log_buffer_));
+  }
+  PomeRcGuard guard_;
+};
+
+// Paper mode, k_cong = K = 3, no compaction debt: a non-base level at 3x its
+// target is below the 2^3 threshold, so it is neither scheduled nor picked.
+TEST_F(PomeRcPickerTest, PaperThrottlesLevelBelowThreshold) {
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  urings.rc.K = 3;
+  level_compaction_picker.set_pome_k_cong(3);
+  SetUpLevels();
+  AddRun(1, 10U, 1, 1 * kMB);     // L1 (base level) well under target
+  AddRun(2, 20U, 3, 100 * kMB);   // L2 at 3x of its 100 MB target
+  UpdateVersionStorageInfo();
+  ASSERT_GE(vstorage_->CompactionScore(0), 1.0);  // stock would compact L2
+  ASSERT_EQ(vstorage_->PomeKCap(), 3);
+  ASSERT_FALSE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+  ASSERT_TRUE(Pick() == nullptr);
+}
+
+// Same state plus 4 L0 files (trigger 4): the L0 score is retained, so the
+// gate opens and the pick starts at L0.
+TEST_F(PomeRcPickerTest, PaperRetainsL0Score) {
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  level_compaction_picker.set_pome_k_cong(3);
+  SetUpLevels();
+  AddRun(1, 10U, 1, 1 * kMB);
+  AddRun(2, 20U, 3, 100 * kMB);
+  for (uint32_t i = 0; i < 4; ++i) {
+    Add(0, 1U + i, "100000", "100999", 1 * kMB, 0, 200 + i, 200 + i);
+  }
+  UpdateVersionStorageInfo();
+  ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+  auto c = Pick();
+  ASSERT_TRUE(c != nullptr);
+  ASSERT_EQ(c->start_level(), 0);
+}
+
+// Compaction debt at or above head_hi of the soft limit removes the throttle
+// (kcap = 0) even when k_cong = K, so a pending-bytes stall can always drain.
+TEST_F(PomeRcPickerTest, PaperDebtCapLiftsThrottle) {
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  level_compaction_picker.set_pome_k_cong(3);
+  SetUpLevels();
+  mutable_cf_options_.soft_pending_compaction_bytes_limit = 64 * kMB;
+  mutable_cf_options_.hard_pending_compaction_bytes_limit = 128 * kMB;
+  AddRun(1, 10U, 1, 1 * kMB);
+  AddRun(2, 20U, 3, 100 * kMB);
+  // A non-empty L3 so the L2 excess is not a trivial move (the estimate only
+  // counts fan-out into a non-empty next level).
+  AddRun(3, 30U, 1, 100 * kMB);
+  UpdateVersionStorageInfo();
+  ASSERT_GE(vstorage_->estimated_compaction_needed_bytes(), 48 * kMB);
+  ASSERT_GE(vstorage_->PomeDebtP(), 0.75);
+  ASSERT_EQ(vstorage_->PomeKCap(), 0);
+  ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+  auto c = Pick();
+  ASSERT_TRUE(c != nullptr);
+  ASSERT_EQ(c->start_level(), 2);
+}
+
+// The base level threshold is capped at 2^base_kmax (default 1 -> 2x), so
+// L1 at 2.5x of target is compacted even with k_cong = 3 and no debt.
+TEST_F(PomeRcPickerTest, PaperBaseLevelCap) {
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  urings.rc.base_kmax = 1;
+  level_compaction_picker.set_pome_k_cong(3);
+  SetUpLevels();
+  AddRun(1, 10U, 5, 5 * kMB);     // 25 MB = 2.5x of the 10 MB target
+  UpdateVersionStorageInfo();
+  ASSERT_EQ(vstorage_->PomeKCap(), 3);
+  ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+  auto c = Pick();
+  ASSERT_TRUE(c != nullptr);
+  ASSERT_EQ(c->start_level(), 1);
+}
+
+// Off mode is stock gating: k_cong is ignored and the gate has no side effect.
+TEST_F(PomeRcPickerTest, OffIsStockGating) {
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcOff;
+  level_compaction_picker.set_pome_k_cong(3);
+  SetUpLevels();
+  AddRun(1, 10U, 1, 1 * kMB);
+  AddRun(2, 20U, 3, 100 * kMB);
+  UpdateVersionStorageInfo();
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+  }
+  auto c = Pick();
+  ASSERT_TRUE(c != nullptr);
+  ASSERT_EQ(c->start_level(), 2);
+}
+
+// The original seek-driven gate with the fixed L0 x6 multiplier has been
+// removed: "legacy" is no longer a mode and falls back to the paper
+// controller like any unknown value.
+TEST(PomeRcModeTest, LegacyModeIsRemoved) {
+  ASSERT_EQ(PomeRcModeFromString("legacy"), kPomeRcPaper);
+  ASSERT_EQ(PomeRcModeFromString("paper"), kPomeRcPaper);
+  ASSERT_EQ(PomeRcModeFromString("off"), kPomeRcOff);
+  ASSERT_EQ(PomeRcModeFromString(nullptr), kPomeRcPaper);
+}
+
+// ---- PomeRcStep: the controller's congestion step ----
+namespace {
+PomeRcConfig PinnedUbConfig() {
+  PomeRcConfig c;
+  c.mode = kPomeRcPaper;
+  c.K = 3;
+  c.hold = 2;
+  c.relax = 2;
+  c.ub_wal_pinned = true;
+  c.ub_wal_Bps = 100;
+  c.ub_l0_pinned = true;
+  c.ub_l0_Bps = 100;
+  return c;
+}
+PomeRcInputs Tick(double r_wal, double r_l0, bool comp_active = true,
+                  bool stalled = false) {
+  PomeRcInputs in;
+  in.dt_s = 1.0;
+  in.r_wal = r_wal;
+  in.l0_sample = true;
+  in.l0_sample_Bps = r_l0;
+  in.comp_active = comp_active;
+  in.stalled = stalled;
+  return in;
+}
+}  // namespace
+
+// Both WAL and L0 rates below alpha * UB while compaction runs: k rises one
+// step per 'hold' congested ticks and saturates at K (lower bound 2^-K).
+TEST(PomeRcStepTest, CongestionRaisesKUpToLowerBound) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  std::vector<int> ks;
+  for (int i = 0; i < 8; ++i) {
+    PomeRcStep(c, Tick(40, 40), &s);
+    ASSERT_TRUE(s.congested);
+    ks.push_back(s.k_cong);
+  }
+  ASSERT_EQ(ks, (std::vector<int>{0, 1, 1, 2, 2, 3, 3, 3}));
+}
+
+// Only one of the two rates low: not congestion (both are required).
+TEST(PomeRcStepTest, OneLowRateIsNotCongestion) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  for (int i = 0; i < 6; ++i) {
+    PomeRcStep(c, Tick(40, 90), &s);
+    ASSERT_FALSE(s.congested);
+  }
+  ASSERT_EQ(s.k_cong, 0);
+}
+
+// Congestion alleviates: k is restored one step per 'relax' calm ticks.
+TEST(PomeRcStepTest, CalmTicksRestoreK) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  s.k_cong = 3;
+  std::vector<int> ks;
+  for (int i = 0; i < 7; ++i) {
+    PomeRcStep(c, Tick(90, 90), &s);
+    ks.push_back(s.k_cong);
+  }
+  ASSERT_EQ(ks, (std::vector<int>{3, 2, 2, 1, 1, 0, 0}));
+}
+
+// A write stall is never treated as congestion: k drops on every stalled tick.
+TEST(PomeRcStepTest, StallDropsKEveryTick) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  s.k_cong = 3;
+  PomeRcStep(c, Tick(10, 10, true, /*stalled=*/true), &s);
+  ASSERT_FALSE(s.congested);
+  ASSERT_EQ(s.k_cong, 2);
+  PomeRcStep(c, Tick(10, 10, true, /*stalled=*/true), &s);
+  ASSERT_EQ(s.k_cong, 1);
+}
+
+// An idle client (WAL rate below demand * UB) or no compaction running is not
+// congestion.
+TEST(PomeRcStepTest, IdleOrNoCompactionIsNotCongestion) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  for (int i = 0; i < 4; ++i) {
+    PomeRcStep(c, Tick(1, 1), &s);
+    ASSERT_FALSE(s.congested);
+    ASSERT_FALSE(s.demand);
+  }
+  for (int i = 0; i < 4; ++i) {
+    PomeRcStep(c, Tick(40, 40, /*comp_active=*/false), &s);
+    ASSERT_FALSE(s.congested);
+  }
+  ASSERT_EQ(s.k_cong, 0);
+}
+
+// Learned upper bounds: raised by any non-stalled window, never by a stalled
+// one; then a drop to below half is detected as congestion.
+TEST(PomeRcStepTest, LearnsUpperBoundOutsideStalls) {
+  PomeRcConfig c = PinnedUbConfig();
+  c.ub_wal_pinned = false;
+  c.ub_l0_pinned = false;
+  c.ub_wal_Bps = 0;
+  c.ub_l0_Bps = 0;
+  PomeRcState s;
+  PomeRcStep(c, Tick(100, 100), &s);
+  ASSERT_NEAR(s.ub_wal, 100, 1);
+  ASSERT_NEAR(s.ub_l0, 100, 1);
+  ASSERT_FALSE(s.congested);
+  PomeRcStep(c, Tick(500, 100, true, /*stalled=*/true), &s);
+  ASSERT_LT(s.ub_wal, 101);
+  // A long drop: the smoothed L0 rate converges below half of its UB.
+  bool congested = false;
+  for (int i = 0; i < 10; ++i) {
+    PomeRcStep(c, Tick(30, 30), &s);
+    congested |= s.congested;
+  }
+  ASSERT_TRUE(congested);
+  ASSERT_GE(s.k_cong, 1);
+}
+
+// A stall whose only cause is the memtable limit (flushes cannot keep up)
+// is the paper's congestion symptom: with both rates low it raises k, and it
+// does not raise the learned upper bounds.
+TEST(PomeRcStepTest, FlushBoundStallCanBeCongestion) {
+  PomeRcConfig c = PinnedUbConfig();
+  PomeRcState s;
+  for (int i = 0; i < 4; ++i) {
+    PomeRcInputs in = Tick(30, 30);
+    in.flush_bound = true;
+    PomeRcStep(c, in, &s);
+    ASSERT_TRUE(s.congested);
+  }
+  ASSERT_EQ(s.k_cong, 2);
+  c.ub_wal_pinned = false;
+  c.ub_l0_pinned = false;
+  PomeRcState s2;
+  s2.ub_wal = 100;
+  s2.ub_l0 = 100;
+  PomeRcInputs in = Tick(500, 500);
+  in.flush_bound = true;
+  PomeRcStep(c, in, &s2);
+  ASSERT_LT(s2.ub_wal, 101);
+  ASSERT_LT(s2.ub_l0, 101);
+}
+
+// Read relief: seek misses at or above miss_relax_ps step k down and
+// suppress congestion.
+TEST(PomeRcStepTest, ReadReliefStepsKDown) {
+  PomeRcConfig c = PinnedUbConfig();
+  c.miss_relax_ps = 100;
+  PomeRcState s;
+  s.k_cong = 2;
+  PomeRcInputs in = Tick(40, 40);
+  in.miss_ps = 500;
+  PomeRcStep(c, in, &s);
+  ASSERT_FALSE(s.congested);
+  ASSERT_EQ(s.k_cong, 1);
+}
+
+// POME_RC_FORCE_K pins k, and POME_RC_FORCE_UNTIL_S releases it.
+TEST(PomeRcStepTest, ForceKAndRelease) {
+  PomeRcConfig c = PinnedUbConfig();
+  c.force_k = 3;
+  c.force_until_s = 10;
+  PomeRcState s;
+  PomeRcInputs in = Tick(90, 90);
+  in.since_start_s = 1;
+  PomeRcStep(c, in, &s);
+  ASSERT_EQ(s.k_cong, 3);
+  in.since_start_s = 11;
+  PomeRcStep(c, in, &s);
+  PomeRcStep(c, in, &s);
+  ASSERT_EQ(s.k_cong, 2);
+}
+
 TEST_F(CompactionPickerTest, NeedsCompactionUniversal) {
   NewVersionStorage(1, kCompactionStyleUniversal);
   UniversalCompactionPicker universal_compaction_picker(ioptions_, &icmp_);

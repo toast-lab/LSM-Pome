@@ -48,6 +48,10 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Process-wide Pome io_uring state; the flush service rate below feeds the
+// I/O rate controller.
+extern Urings urings;
+
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
     case FlushReason::kOthers:
@@ -1029,6 +1033,12 @@ Status FlushJob::WriteLevel0Table() {
   if (has_output) {
     stats.bytes_written = meta_.fd.GetFileSize();
     stats.num_output_files = 1;
+    // Pome I/O rate controller: L0 write throughput signal = flush service
+    // rate (bytes per microsecond of flush, the Pome WAL io_uring wait
+    // included). Process-wide counters (one DB per process in db_bench).
+    urings.rc_flush_bytes.fetch_add(stats.bytes_written,
+                                    std::memory_order_relaxed);
+    urings.rc_flush_us.fetch_add(micros, std::memory_order_relaxed);
   }
 
   const auto& blobs = edit_->GetBlobFileAdditions();

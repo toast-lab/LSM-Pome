@@ -442,6 +442,14 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
     file.DeleteMetadata();
   }
 
+  // FIX(TODO.11): confirm finished compactions whose async fsyncs have all
+  // completed (non-blocking; only job_finished queues, see
+  // Urings::ReapFinishedQueues), so their retained inputs move to
+  // ToBeDeteleted and are deleted right below. Before this, inputs were
+  // released only when a later compaction consumed the outputs (or the queue
+  // was stolen), so the parents of bottom-level outputs stayed on disk.
+  urings.ReapFinishedQueues();
+
   // re deletiong from to_be_deleted uring file
   {
     std::lock_guard<std::mutex> lock(urings.mtx);

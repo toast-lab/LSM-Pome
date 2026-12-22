@@ -9,8 +9,17 @@
 #include "db/db_test_util.h"
 #include "env/composite_env_wrapper.h"
 #include "test_util/mock_time_env.h"
+#include "env/io_posix.h"
 
 namespace ROCKSDB_NAMESPACE {
+extern Urings urings;
+
+// Pome registers one extra periodic task (the I/O rate controller tick) per
+// DB when POME_RC_MODE=paper, the default. Read after the first DB::Open,
+// which is when the configuration is loaded.
+static size_t PomeRcTaskNum() {
+  return urings.rc.mode == kPomeRcPaper ? 1 : 0;
+}
 
 #ifndef ROCKSDB_LITE
 class PeriodicTaskSchedulerTest : public DBTestBase {
@@ -71,7 +80,7 @@ TEST_F(PeriodicTaskSchedulerTest, Basic) {
 
   const PeriodicTaskScheduler& scheduler =
       dbfull()->TEST_GetPeriodicTaskScheduler();
-  ASSERT_EQ(3, scheduler.TEST_GetValidTaskNum());
+  ASSERT_EQ(3 + PomeRcTaskNum(), scheduler.TEST_GetValidTaskNum());
 
   ASSERT_EQ(1, dump_st_counter);
   ASSERT_EQ(1, pst_st_counter);
@@ -104,14 +113,14 @@ TEST_F(PeriodicTaskSchedulerTest, Basic) {
   ASSERT_EQ(3, pst_st_counter);
   ASSERT_EQ(4, flush_info_log_counter);
 
-  ASSERT_EQ(1u, scheduler.TEST_GetValidTaskNum());
+  ASSERT_EQ(1 + PomeRcTaskNum(), scheduler.TEST_GetValidTaskNum());
 
   // Re-enable one task
   ASSERT_OK(dbfull()->SetDBOptions({{"stats_dump_period_sec", "5"}}));
   ASSERT_EQ(5u, dbfull()->GetDBOptions().stats_dump_period_sec);
   ASSERT_EQ(0u, dbfull()->GetDBOptions().stats_persist_period_sec);
 
-  ASSERT_EQ(2, scheduler.TEST_GetValidTaskNum());
+  ASSERT_EQ(2 + PomeRcTaskNum(), scheduler.TEST_GetValidTaskNum());
 
   dbfull()->TEST_WaitForPeridicTaskRun(
       [&] { mock_clock_->MockSleepForSeconds(static_cast<int>(kPeriodSec)); });
@@ -151,7 +160,8 @@ TEST_F(PeriodicTaskSchedulerTest, MultiInstances) {
   auto dbi = static_cast_with_check<DBImpl>(dbs[kInstanceNum - 1]);
 
   const PeriodicTaskScheduler& scheduler = dbi->TEST_GetPeriodicTaskScheduler();
-  ASSERT_EQ(kInstanceNum * 3, scheduler.TEST_GetValidTaskNum());
+  ASSERT_EQ(kInstanceNum * (3 + PomeRcTaskNum()),
+            scheduler.TEST_GetValidTaskNum());
 
   int expected_run = kInstanceNum;
   dbi->TEST_WaitForPeridicTaskRun(

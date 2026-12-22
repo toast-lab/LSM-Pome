@@ -68,6 +68,7 @@
 #include "util/repeatable_thread.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
+#include "db/db_impl/pome_rc.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1192,6 +1193,12 @@ class DBImpl : public DB {
 
   // record current sequence number to time mapping
   void RecordSeqnoToTimeMapping();
+
+  // Pome I/O rate controller (db_impl_pome_rc.cc). PomeRcTick acts at most
+  // once per POME_RC_TICK_MS; REQUIRES: mutex_ held. PomeRcTimerTick is the
+  // periodic-task entry and takes mutex_ itself.
+  void PomeRcTick();
+  void PomeRcTimerTick();
 
   // Interface to block and signal the DB in case of stalling writes by
   // WriteBufferManager. Each DBImpl object contains ptr to WBMStallInterface.
@@ -2532,6 +2539,9 @@ class DBImpl : public DB {
 
   // stores the number of compactions are currently running
   int num_running_compactions_;
+
+  // Pome I/O rate controller state. Protected by mutex_.
+  PomeRcState pome_rc_;
 
   // number of background memtable flush jobs, submitted to the HIGH pool
   int bg_flush_scheduled_;

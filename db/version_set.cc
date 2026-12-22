@@ -3303,7 +3303,10 @@ void VersionStorageInfo::ComputeCompactionScore(
           }
         }
       }
-      score *=6;
+      // Pome: the L0 score is retained as computed above (paper: "the
+      // calculation of L0's score is retained"). The original code multiplied
+      // it by 6, which kept L0->L1 (pulling in all of L1) and intra-L0 jobs
+      // ahead of L1->L2 and starved the base level; that multiplier is gone.
     } else {
       // Compute the ratio of current size to size limit.
       uint64_t level_bytes_no_compacting = 0;
@@ -3336,6 +3339,25 @@ void VersionStorageInfo::ComputeCompactionScore(
     }
     compaction_level_[level] = level;
     compaction_score_[level] = score;
+  }
+  // Pome: size/target ratio of every non-L0 level, the quantity the rate
+  // controller's 2^k threshold is applied to. Equals the stock score whenever
+  // the stock score is >= 1 (non-dynamic: identical; dynamic: score >= 1 only
+  // when the ratio is >= 1).
+  pome_ratio_.assign(num_levels(), 0.0);
+  for (int level = 1; compaction_style_ == kCompactionStyleLevel &&
+                      level <= MaxInputLevel();
+       level++) {
+    uint64_t bytes = 0;
+    for (auto* f : files_[level]) {
+      if (!f->being_compacted) {
+        bytes += f->compensated_file_size;
+      }
+    }
+    const uint64_t target = MaxBytesForLevel(level);
+    pome_ratio_[level] =
+        target > 0 ? static_cast<double>(bytes) / static_cast<double>(target)
+                   : 0.0;
   }
 
   // sort all the levels based on their score. Higher scores get listed
@@ -3373,6 +3395,71 @@ void VersionStorageInfo::ComputeCompactionScore(
   }
 
   EstimateCompactionBytesNeeded(mutable_cf_options);
+  PomeComputeCap(mutable_cf_options);
+}
+
+// Pome I/O rate controller: the debt cap. While the compaction debt is a small
+// fraction of the soft pending-compaction-bytes limit the controller may use
+// its full range K; the range shrinks linearly between head_lo and head_hi and
+// is 0 (stock RocksDB gating) from head_hi on, and also when L0 is at the
+// level RocksDB itself treats as "speed up compaction". Because the cap is a
+// pure function of this version, the version that decides a write stall also
+// lifts the throttle, so a throttle can never hold a stall in place.
+void VersionStorageInfo::PomeComputeCap(const MutableCFOptions& m) {
+  const PomeRcConfig& c = urings.rc;
+  pome_p_ = 0;
+  if (c.mode == kPomeRcOff) {
+    pome_kcap_ = 0;
+    return;
+  }
+  if (c.no_cap) {
+    pome_kcap_ = c.K;
+    return;
+  }
+  const uint64_t lim = m.soft_pending_compaction_bytes_limit
+                           ? m.soft_pending_compaction_bytes_limit
+                           : m.hard_pending_compaction_bytes_limit;
+  double p = lim ? static_cast<double>(estimated_compaction_needed_bytes_) /
+                       static_cast<double>(lim)
+                 : 0.0;
+  // Same threshold as GetL0ThresholdSpeedupCompaction() in column_family.cc.
+  const int trig = m.level0_file_num_compaction_trigger;
+  const int slow = m.level0_slowdown_writes_trigger;
+  if (trig >= 0) {
+    const int64_t l0_speedup =
+        std::min<int64_t>(2 * static_cast<int64_t>(trig),
+                          static_cast<int64_t>(trig) + (slow - trig) / 4);
+    if (l0_delay_trigger_count() >= l0_speedup) {
+      p = std::max(p, 1.0);
+    }
+  }
+  pome_p_ = p;
+  if (p <= c.head_lo) {
+    pome_kcap_ = c.K;
+  } else if (p >= c.head_hi || c.head_hi <= c.head_lo) {
+    pome_kcap_ = 0;
+  } else {
+    pome_kcap_ = static_cast<int>(
+        std::floor(c.K * (c.head_hi - p) / (c.head_hi - c.head_lo)));
+  }
+  if (pome_kcap_ < 0) pome_kcap_ = 0;
+  if (pome_kcap_ > c.K) pome_kcap_ = c.K;
+}
+
+bool VersionStorageInfo::PomeEligible(int level, int k_cong) const {
+  if (level <= 0) {
+    return true;  // L0 score is retained (paper: "the calculation of L0's
+                  // score is retained")
+  }
+  int k = std::min(k_cong, pome_kcap_);
+  if (level == base_level()) {
+    k = std::min(k, urings.rc.base_kmax);
+  }
+  if (k <= 0) {
+    return true;  // stock gating: the caller already requires score >= 1
+  }
+  if (k > 30) k = 30;
+  return PomeRatio(level) >= static_cast<double>(1u << k);
 }
 
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {

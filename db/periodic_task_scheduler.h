@@ -23,6 +23,7 @@ enum class PeriodicTaskType : uint8_t {
   kPersistStats,
   kFlushInfoLog,
   kRecordSeqnoTime,
+  kPomeRateCtl,  // Pome I/O rate controller tick (POME_RC_MODE=paper)
   kMax,
 };
 

@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <set>
 #include <string>
@@ -222,7 +223,18 @@ class CompactionPicker {
 
   const InternalKeyComparator* icmp() const { return icmp_; }
 
+  // Pome I/O rate controller: congestion step k_cong of this column family
+  // (non-L0 levels need size/target >= 2^min(k_cong, kcap) to be compacted).
+  // Written by DBImpl::PomeRcTick, read by NeedsCompaction / PickCompaction.
+  void set_pome_k_cong(int k) {
+    pome_k_cong_.store(k, std::memory_order_relaxed);
+  }
+  int pome_k_cong() const {
+    return pome_k_cong_.load(std::memory_order_relaxed);
+  }
+
  protected:
+  std::atomic<int> pome_k_cong_{0};
   const ImmutableOptions& ioptions_;
 
 // A helper function to SanitizeCompactionInputFiles() that

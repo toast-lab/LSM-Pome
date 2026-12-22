@@ -109,6 +109,7 @@
 #include "utilities/trace/replayer_impl.h"
 
 namespace ROCKSDB_NAMESPACE {
+extern Urings urings;  // Pome io_uring state and rate-controller config
 
 const std::string kDefaultColumnFamilyName("default");
 const std::string kPersistentStatsColumnFamilyName(
@@ -275,6 +276,8 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   periodic_task_functions_.emplace(
       PeriodicTaskType::kRecordSeqnoTime,
       [this]() { this->RecordSeqnoToTimeMapping(); });
+  periodic_task_functions_.emplace(PeriodicTaskType::kPomeRateCtl,
+                                   [this]() { this->PomeRcTimerTick(); });
 #endif  // ROCKSDB_LITE
 
   versions_.reset(new VersionSet(dbname_, &immutable_db_options_, file_options_,
@@ -832,6 +835,21 @@ Status DBImpl::StartPeriodicTaskScheduler() {
   Status s = periodic_task_scheduler_.Register(
       PeriodicTaskType::kFlushInfoLog,
       periodic_task_functions_.at(PeriodicTaskType::kFlushInfoLog));
+
+  // Pome I/O rate controller: periodic tick (whole seconds, at least 1; the
+  // tick itself acts at most once per POME_RC_TICK_MS and is also driven by
+  // SuperVersion installs). Unregistered with every other task type in
+  // CancelAllBackgroundWork.
+  ROCKS_LOG_INFO(immutable_db_options_.info_log, "[pome-rc] config %s",
+                 urings.RateCtlConfigString().c_str());
+  if (s.ok() && urings.rc.mode == kPomeRcPaper) {
+    const uint64_t period_s =
+        std::max<uint64_t>(1, (urings.rc.tick_us + 999999) / 1000000);
+    s = periodic_task_scheduler_.Register(
+        PeriodicTaskType::kPomeRateCtl,
+        periodic_task_functions_.at(PeriodicTaskType::kPomeRateCtl),
+        period_s);
+  }
 
   return s;
 #else

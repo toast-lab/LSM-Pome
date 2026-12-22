@@ -3029,6 +3029,7 @@ void DBImpl::BackgroundCallCompaction(PrepickedCompaction* prepicked_compaction,
 
     assert(num_running_compactions_ > 0);
     num_running_compactions_--;
+    ++pome_rc_.comp_done_in_win;  // Pome rate controller: compaction activity
 
     if (bg_thread_pri == Env::Priority::LOW) {
       bg_compaction_scheduled_--;
@@ -3778,6 +3779,10 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
           my_cfd->current()->storage_info()->bottommost_files_mark_threshold());
     }
   }
+
+  // Pome I/O rate controller: event-driven tick (acts at most once per
+  // POME_RC_TICK_MS; no-op unless POME_RC_MODE=paper).
+  PomeRcTick();
 
   // Whenever we install new SuperVersion, we might need to issue new flushes or
   // compactions.

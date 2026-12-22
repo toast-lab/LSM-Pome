@@ -84,8 +84,51 @@ struct uring_queue{
   // A failed queue is quarantined: never claimed again, its store_filenumber
   // is never promoted, so grandparent SSTs are retained (durability net).
   std::atomic<bool> sync_failed{false};
+  // Set by CompactionJob::Run once the job is completely finished (its input
+  // file numbers are recorded in store_filenumber). Only then may another
+  // thread reap this queue; producer_done is set earlier, before that step.
+  std::atomic<bool> job_finished{false};
 };
 enum uring_type;
+
+// ---- Pome I/O rate controller (Pome paper, HPDC'26, "I/O Rate Control for Smooth
+// Execution"). Configuration is read once from the environment by
+// Urings::InitRateCtl(); unit tests may assign urings.rc directly.
+//   paper  : congestion (WAL and L0 throughput both below alpha*UB) raises
+//            k_cong by one step (non-L0 scores halved, i.e. a level needs
+//            ratio >= 2^k to be eligible), down to the lower bound 2^-K; the
+//            per-version debt cap lowers k back to 0 before the
+//            pending-compaction-bytes limit is reached, so throttling can
+//            never hold a write stall in place. L0 score is retained.
+//   off    : stock RocksDB compaction gating, Pome I/O path unchanged.
+enum PomeRcMode : int { kPomeRcOff = 0, kPomeRcPaper = 1 };
+
+// Parses POME_RC_MODE ("paper", "off"/"stock"); nullptr or an unknown value
+// gives paper (unknown values are reported on stderr).
+int PomeRcModeFromString(const char* m);
+
+struct PomeRcConfig {
+  int mode = kPomeRcPaper;
+  int K = 3;                     // lower bound of the score scale = 2^-K
+  uint64_t tick_us = 1000000;    // controller period
+  double alpha = 0.5;            // congestion: both rates below alpha * UB
+  double demand = 0.05;          // WAL rate below demand * UB = client idle
+  int hold = 2;                  // congested ticks needed to step k up
+  int relax = 2;                 // calm ticks needed to step k down
+  double ub_halflife_s = 600;    // decay of the learned upper bounds
+  bool ub_wal_pinned = false;    // UB given in env (paper's calibration)
+  bool ub_l0_pinned = false;
+  double ub_wal_Bps = 0;         // pinned UB, bytes per second
+  double ub_l0_Bps = 0;
+  double head_lo = 0.25;         // debt fraction p <= head_lo: full K allowed
+  double head_hi = 0.75;         // p >= head_hi: no throttling at all
+  int base_kmax = 1;             // base level threshold at most 2^base_kmax
+  double miss_relax_ps = 0;      // read relief: seek-miss/s that steps k down
+  int force_k = -1;              // debug: pin k_cong
+  double force_until_s = 0;      // release the pin after this many seconds
+  bool no_cap = false;           // ablation: ignore the debt cap
+};
+
 class Urings{
   public:
     Urings()
@@ -127,8 +170,31 @@ class Urings{
     // Version::Get() readers and read/reset under DB mutex_ in NeedsCompaction
     // -> data race / UB. Pure heuristic counter, relaxed ordering suffices.
     std::atomic<uint32_t> allowed_seeks{0};
-    double score_adjustment = 1.0;
+    // Reaps (wait_for_queue) only queues whose job_finished is set and whose
+    // completions are all ready, so it never blocks. Returns the number reaped.
+    size_t ReapFinishedQueues();
+    // Number of live ColumnFamilyData objects in the process (all DBs). The
+    // compaction queues are process-wide, so they may only be torn down when
+    // the last one goes away (dropping one column family, or closing one of
+    // several DBs, must not destroy queues other column families still use).
+    std::atomic<int> cfd_users{0};
+    // Teardown helper for the last user: waits for every in-flight async fsync
+    // of every finished compaction queue, closes the fds kept for them and
+    // promotes the queues' recorded inputs (wait_for_queue). Blocking.
+    // REQUIRES: caller holds urings.mtx; no compaction is running.
+    size_t DrainAllCompactionQueues();
     struct uring_queue** log_urings = nullptr;
+
+    // ---- Pome I/O rate controller ----
+    PomeRcConfig rc;
+    // Reads POME_RC_* once per
+    // process (std::call_once); later calls are no-ops.
+    void InitRateCtl();
+    // One-line description of rc for the DB LOG.
+    std::string RateCtlConfigString() const;
+    // Flush service-rate signal (process-wide; db_bench opens one DB).
+    std::atomic<uint64_t> rc_flush_bytes{0};
+    std::atomic<uint64_t> rc_flush_us{0};
     
   private: 
     uint16_t get_id(uint16_t num, uint16_t mask);

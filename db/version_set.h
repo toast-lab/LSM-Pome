@@ -246,6 +246,28 @@ class VersionStorageInfo {
   // Return idx'th highest score
   double CompactionScore(int idx) const { return compaction_score_[idx]; }
 
+  // ---- Pome I/O rate controller (see PomeRcConfig in env/io_posix.h) ----
+  // Largest congestion step this version still allows: K with little
+  // compaction debt, 0 once the debt reaches head_hi of the soft
+  // pending-compaction-bytes limit or L0 reaches the speed-up threshold.
+  // Computed by ComputeCompactionScore.
+  int PomeKCap() const { return pome_kcap_; }
+  // Debt fraction p = estimated_compaction_needed_bytes / soft limit (1.0 when
+  // L0 is at the speed-up threshold).
+  double PomeDebtP() const { return pome_p_; }
+  // size / MaxBytesForLevel of 'level' (>0), files being compacted excluded.
+  double PomeRatio(int level) const {
+    return (level >= 0 && level < static_cast<int>(pome_ratio_.size()))
+               ? pome_ratio_[level]
+               : 0.0;
+  }
+  // True if non-L0 'level' may be compacted at congestion step k_cong, i.e.
+  // its ratio reaches 2^min(k_cong, kcap) (base level: also <= base_kmax).
+  bool PomeEligible(int level, int k_cong) const;
+  // Recomputes pome_p_ / pome_kcap_ from estimated_compaction_needed_bytes_
+  // and the L0 count; called at the end of ComputeCompactionScore.
+  void PomeComputeCap(const MutableCFOptions& mutable_cf_options);
+
   void GetOverlappingInputs(
       int level, const InternalKey* begin,  // nullptr means before all keys
       const InternalKey* end,               // nullptr means after all keys
@@ -692,6 +714,10 @@ class VersionStorageInfo {
   std::vector<int> compaction_level_;
   int l0_delay_trigger_count_ = 0;  // Count used to trigger slow down and stop
                                     // for number of L0 files.
+  // Pome I/O rate controller, set by ComputeCompactionScore / PomeComputeCap.
+  int pome_kcap_ = 0;
+  double pome_p_ = 0;
+  std::vector<double> pome_ratio_;
 
   // Compact cursors for round-robin compactions in each level
   std::vector<InternalKey> compact_cursor_;

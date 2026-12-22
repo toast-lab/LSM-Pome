@@ -629,6 +629,7 @@ Status CompactionJob::Run() {
   uptr = urings.get_empty_element(job_id_);
   compaction = compact_->compaction;
   compaction->uptr = uptr;
+  if (uptr != nullptr) uptr->job_finished.store(false, std::memory_order_release);
   
 
   assert(num_threads > 0);
@@ -848,6 +849,19 @@ Status CompactionJob::Run() {
 
   RecordCompactionIOStats();
   LogFlush(db_options_.info_log);
+  // Run is completely finished here: store_filenumber has been written. Other
+  // threads may reap this queue only after seeing this flag (producer_done is
+  // not enough: it is set before that step).
+  if (uptr != nullptr) uptr->job_finished.store(true, std::memory_order_release);
+  // FIX(TODO.11): a job that submitted no async fsync (no output files, or a
+  // wrapped FileSystem whose ASync falls back to a synchronous Sync) has
+  // nothing to confirm, so its inputs need not be retained. Before this they
+  // stayed in reserve_input/no_ref until some later compaction consumed the
+  // outputs, which for bottom-level outputs may never happen.
+  if (uptr != nullptr && uptr->sync_count == 0) {
+    std::lock_guard<std::mutex> lock(urings.mtx);
+    urings.wait_for_queue(uptr);
+  }
   TEST_SYNC_POINT("CompactionJob::Run():End");
 
   compact_->status = status;
